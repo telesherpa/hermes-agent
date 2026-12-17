@@ -45,9 +45,9 @@ def persist_worker_delegation(store, *, epoch, execution_id, session_id, generat
     sent = WorkerDelegationPayload(payload)
     if name == 'dispatch':
         owner_started_at, refused = _probe(worker_pid, worker_birth)
-        workers.dispatch_delegation(**receipt, dispatch=sent, owner_started_at=owner_started_at,
-                                    probe_refused=refused)
-        return {'value': None}
+        refusal = workers.dispatch_delegation(**receipt, dispatch=sent, owner_started_at=owner_started_at,
+                                              probe_refused=refused)
+        return {'value': None} if refusal is None else {'refused': refusal}
     if name == 'complete':
         workers.complete_delegation(**receipt, completion=sent)
         return {'value': None}

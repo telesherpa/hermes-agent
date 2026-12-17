@@ -7,6 +7,7 @@ import os
 import threading
 
 from agent.runtime_session_store import WorkerPersistenceError, call_off_event_loop, is_worker_process
+from persistence import AuthorityRefusal
 
 _store = None
 _lock = threading.Lock()
@@ -47,11 +48,15 @@ class WorkerDelegationLedger:
         if any(record.get(key) for key in _ROUTING_KEYS):
             raise WorkerPersistenceError('unsupported_producer')
         # Reached from a tool callback, on Relay's loop (#139029).
-        return call_off_event_loop(self.store._apply, 'delegation.dispatch', {
+        receipt = call_off_event_loop(self.store._apply, 'delegation.dispatch', {
             key: record.get(key, '') for key in ('delegation_id', 'parent_session_id', 'session_key',
                 'origin_ui_session_id', 'origin_session_id', 'dispatched_at')} | {'task': {
             key: record[key] for key in ('goal', 'goals', 'context', 'toolsets', 'role', 'model', 'is_batch', 'task_indexes')
-            if key in record}})['value']
+            if key in record}})
+        if 'refused' in receipt:
+            # The owner committed the refusal as this sequence's receipt; the store stays healthy.
+            raise AuthorityRefusal(receipt['refused'], field='outstanding_reports')
+        return receipt['value']
 
     def complete(self, event, result, delivery='pending'):
         return self.store._apply('delegation.complete', {'event': event, 'result': result}

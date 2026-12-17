@@ -10,6 +10,7 @@ import math
 import time
 from typing import Any, Literal, Mapping, Optional
 
+from persistence.authority import coordination as coordination_spec
 from persistence.authority.coordination import (
     COMPLETION_DELIVERIES,
     DELEGATION_CLAIM_STALE_SECONDS,
@@ -20,6 +21,7 @@ from persistence.authority.coordination import (
     DELEGATION_ROUTE_KEYS,
     DELEGATION_TASK_KEYS,
 )
+from persistence.core.errors import AuthorityRefusal
 from persistence.core.fences import AuthorityEpoch, ExecutionGeneration
 from persistence.core.identity import JsonValue, SessionId
 from persistence.workers.delegations import (
@@ -35,10 +37,17 @@ from persistence.workers.executions import WorkerExecutionId
 
 from .receipt import Handler, Step, denied, refuse
 
-__all__ = ["InMemoryWorkerDelegationLedger", "_dispatch_row"]
+__all__ = ["InMemoryWorkerDelegationLedger", "_dispatch_row", "_reserve_report_slot"]
 
 _TABLE = "async_delegations"
 _VIEW_FIELDS = ("delegation_id", "origin_session", "state", "dispatched_at", "completed_at", "delivery_state", "delivery_attempts", "origin_session_id")
+
+
+def _reserve_report_slot(table: Mapping[str, dict[str, Any]], delegation_id: str) -> None:
+    """Refuse ``delegation_capacity`` while the ``pending`` rows other than ``delegation_id``'s own fill the cap (looked up on the spec module, as the SQLite backend does)."""
+    outstanding = sum(1 for key, row in table.items() if key != delegation_id and row["delivery_state"] == "pending")
+    if outstanding >= coordination_spec.DELEGATION_MAX_DURABLE_PENDING:
+        raise AuthorityRefusal("delegation_capacity", field="outstanding_reports", detail=f"{outstanding} child reports are still owed")
 
 
 def _dispatch_row(delegation_id: str, origin_session: str, origin_session_id: Optional[str], dispatched_at: float) -> dict[str, Any]:
@@ -108,6 +117,10 @@ def _dispatch(*, worker_pid: int, owner_started_at: Optional[int], probe_refused
             raise denied("worker_execution", eid)
         if probe_refused is not None:
             refuse(probe_refused)
+        try:
+            _reserve_report_slot(table, payload["delegation_id"])
+        except AuthorityRefusal as exc:
+            return {"refused": exc.reason}
         row = _dispatch_row(payload["delegation_id"], payload["session_key"], payload["origin_session_id"], payload["dispatched_at"])
         row.update(origin_ui_session_id=payload["origin_ui_session_id"], parent_session_id=sid, owner_execution_id=eid,
                    owner_pid=worker_pid, owner_birth=owner_started_at, task=payload["task"])
@@ -224,17 +237,20 @@ class InMemoryWorkerDelegationLedger:
 
     _backend: Any
 
-    def _ledger_op(self, operation: str, payload: Any, handler: Handler, epoch: Any, execution_id: Any, session_id: Any, generation: Any, sequence: Any, worker_pid: Any, worker_birth: Any) -> Any:
+    def _ledger_receipt(self, operation: str, payload: Any, handler: Handler, epoch: Any, execution_id: Any, session_id: Any, generation: Any, sequence: Any, worker_pid: Any, worker_birth: Any) -> dict[str, Any]:
         _text(execution_id)
         if type(worker_pid) is not int or worker_pid <= 0:
             refuse("invalid_params")
         _number(worker_birth)
         return self._apply(operation, payload, handler, epoch=epoch, execution_id=execution_id, session_id=session_id,  # type: ignore[attr-defined]
-                           generation=generation, sequence=sequence)["value"]
+                           generation=generation, sequence=sequence)
 
-    def dispatch_delegation(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, dispatch: WorkerDelegationDispatch | WorkerDelegationPayload, worker_pid: int, worker_birth: float, owner_started_at: int | None, probe_refused: Literal['permission_denied', 'worker_not_live'] | None = None) -> None:
+    def _ledger_op(self, operation: str, payload: Any, handler: Handler, epoch: Any, execution_id: Any, session_id: Any, generation: Any, sequence: Any, worker_pid: Any, worker_birth: Any) -> Any:
+        return self._ledger_receipt(operation, payload, handler, epoch, execution_id, session_id, generation, sequence, worker_pid, worker_birth)["value"]
+
+    def dispatch_delegation(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, dispatch: WorkerDelegationDispatch | WorkerDelegationPayload, worker_pid: int, worker_birth: float, owner_started_at: int | None, probe_refused: Literal['permission_denied', 'worker_not_live'] | None = None) -> Literal['delegation_capacity'] | None:
         handler = _dispatch(worker_pid=worker_pid, owner_started_at=owner_started_at, probe_refused=probe_refused)
-        self._ledger_op("delegation.dispatch", delegation_payload(dispatch), handler, epoch, execution_id, session_id, generation, sequence, worker_pid, worker_birth)
+        return self._ledger_receipt("delegation.dispatch", delegation_payload(dispatch), handler, epoch, execution_id, session_id, generation, sequence, worker_pid, worker_birth).get("refused")
 
     def complete_delegation(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, completion: WorkerDelegationCompletion | WorkerDelegationPayload, worker_pid: int, worker_birth: float) -> None:
         self._ledger_op("delegation.complete", delegation_payload(completion), _complete, epoch, execution_id, session_id, generation, sequence, worker_pid, worker_birth)

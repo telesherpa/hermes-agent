@@ -23,7 +23,7 @@ from persistence.workers.vocabulary import CHILD_SEPARATOR
 from session_rules.legacy_local import same_owner
 
 from ..authority._runtime import _admission, _epoch, _execution_rows, _secret_digest, _session
-from ..authority.coordination import _claim_pending_delivery
+from ..authority.coordination import _claim_pending_delivery, reserve_report_slot
 from ._receipt import apply_worker_receipt
 from ._runtime_workers import compact_terminal_receipts, descendant_range
 
@@ -231,6 +231,12 @@ def _dispatch(holder, conn, session_id, payload, *, execution_id, worker_pid, ow
     # The caller probed the verified worker process before the call.
     if probe_refused is not None:
         raise AuthorityRefusal(probe_refused)
+    try:
+        reserve_report_slot(conn, payload['delegation_id'])
+    except AuthorityRefusal as exc:
+        # Committed as the receipt, like a ``child.reserve`` refusal: a raised one rolls the receipt back and
+        # leaves the entry pending in the worker's journal, which then refuses every later write of the turn.
+        return {'refused': exc.reason}
     now = time.time()
     conn.execute('''INSERT INTO async_delegations
         (delegation_id,origin_session,origin_ui_session_id,parent_session_id,state,dispatched_at,

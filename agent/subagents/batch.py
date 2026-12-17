@@ -284,6 +284,11 @@ _SYNC_FALLBACK_NOTES = {
         "SYNCHRONOUSLY and the result is included above. Raise "
         "delegation.max_concurrent_children in config.yaml to allow more concurrent background delegations."
     ),
+    "reports_full": (
+        "Too many earlier background delegation results were still waiting to be delivered to this chat, so the "
+        "subagent(s) ran SYNCHRONOUSLY and the result is included above. Background delegation is available again "
+        "once those results reach the chat; delegation.max_concurrent_children does not change this limit."
+    ),
 }
 
 def _run_sync_with_note(batch: _Batch, reason: str) -> str:
@@ -520,11 +525,13 @@ def _dispatch_background(batch: _Batch) -> str:
         if not dispatched and batch.detached_only:
             return _refuse_detached_only(batch, f"the background pool is at capacity ({dispatch.get('error', 'rejected')})")
         if not dispatched:
+            # A full report ledger (``reports_full``) is not the pool: its note must not advise a bigger pool.
+            reason = "reports_full" if dispatch.get("reason") == "reports_full" else "at_capacity"
             logger.info(
-                "delegate_task: async pool at capacity (%s); running the whole batch synchronously instead.",
-                dispatch.get("error", "rejected"),
+                "delegate_task: async dispatch refused (%s: %s); running the whole batch synchronously instead.",
+                reason, dispatch.get("error", "rejected"),
             )
-            return _run_sync_with_note(batch, "at_capacity")
+            return _run_sync_with_note(batch, reason)
         # Later units of an admitted call share its slot and cannot be capacity-rejected; a scheduler failure runs
         # the unit inline so no task is silently dropped.
         logger.warning("delegate_task: unit %d/%d not accepted (%s); running it inline.", k + 1, len(units), dispatch.get("error"))

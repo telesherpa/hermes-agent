@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from hermes_constants import get_hermes_home, hermes_home_key
+from persistence import AuthorityRefusal
 from persistence.authority.coordination import (
     DELEGATION_CLAIM_STALE_SECONDS, DELEGATION_MAX_DELIVERY_ATTEMPTS, DELEGATION_ORPHAN_STALE_SECONDS,
     DELEGATION_REPLAY_MAX_AGE_SECONDS, OwnerStamp,
@@ -51,6 +52,9 @@ _refused_by: dict[tuple, set] = {}
 _FENCED_FIELDS = ("session_key", "parent_session_id")
 
 _DEFAULT_MAX_ASYNC_CHILDREN = 3
+# The ledger refused the dispatch (``delegation_capacity``): too many child reports are still owed.
+_REPORTS_FULL_ERROR = ("Async delegation refused: too many earlier background results are still waiting to be "
+                       "delivered. Let them reach the chat first, or run this task synchronously (background=false).")
 # Completed records retained (in memory and in the ledger) for status queries.
 _MAX_RETAINED_COMPLETED = 50
 # Cap retried deliveries so an unroutable row converges to terminal 'dropped'.
@@ -180,7 +184,7 @@ def _persist_dispatch(record: dict[str, Any]) -> None:
 
 
 def _prune_durable_records() -> None:
-    """Bound terminal history, preferring delivered records for deletion."""
+    """Bound settled history, preferring delivered records for deletion; pending promises are never pruned."""
     require_ledger_owner()
     with _DB_LOCK, _ledger() as store:
         store.coordination.prune_delegation_ledger()
@@ -826,12 +830,16 @@ def _batch_status(combined: dict[str, Any]) -> str:
     return "error" if child_results and all(r.get("status") != "completed" for r in child_results) else "completed"
 
 
-def _drop_unsubmitted(delegation_id: str) -> None:
+def _drop_unsubmitted(delegation_id: str, *, retract: bool = True) -> None:
     """Undo a record inserted BEFORE its worker was submitted: release its capacity slot, then
     retract the durable row. A failed persist (a full disk) may leave no row to retract, so a
-    retraction failure is not an error — the leaked slot it would otherwise pin is."""
+    retraction failure is not an error — the leaked slot it would otherwise pin is. ``retract``
+    False only releases the slot: a dispatch the ledger refused wrote nothing, and retracting by
+    id would delete an earlier row of the same id."""
     with _records_lock:
         _records.pop(delegation_id, None)
+    if not retract:
+        return
     try:
         if remote := worker_ledger():
             remote.unscheduled(delegation_id)
@@ -909,8 +917,11 @@ def _dispatch_admitted(
     except Exception as exc:  # health: allow BLE001 -- the slot is released; the caller gets the rejection
         # A full disk (or any storage failure) after the capacity insert must release the slot:
         # a leaked slot permanently narrows the pool for every later delegation.
-        _drop_unsubmitted(delegation_id)
+        reports_full = isinstance(exc, AuthorityRefusal) and exc.reason == "delegation_capacity"
+        _drop_unsubmitted(delegation_id, retract=not reports_full)
         logger.warning("Async delegation%s %s could not be admitted: %s", label, delegation_id, exc)
+        if reports_full:  # ``reason``: no pool setting frees a report slot, so the caller says so
+            return {"status": "rejected", "reason": "reports_full", "error": _REPORTS_FULL_ERROR}
         return {"status": "rejected", "error": f"Failed to schedule async delegation{label}: {exc}"}
     with _records_lock:
         record["_approval_lease"] = lease

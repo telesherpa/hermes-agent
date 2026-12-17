@@ -91,14 +91,19 @@ class SQLiteWorkerExecutionRepository:
         return self._persist(operation, payload, epoch=epoch, execution_id=execution_id, session_id=session_id,
                              generation=generation, sequence=sequence)['value']
 
-    def _ledger(self, operation: str, payload: Any, epoch: Any, execution_id: Any, session_id: Any, generation: Any,
-                sequence: Any, worker_pid: Any, worker_birth: Any, owner_started_at: int | None = None,
-                probe_refused: str | None = None) -> Any:
+    def _ledger_receipt(self, operation: str, payload: Any, epoch: Any, execution_id: Any, session_id: Any,
+                        generation: Any, sequence: Any, worker_pid: Any, worker_birth: Any,
+                        owner_started_at: int | None = None, probe_refused: str | None = None) -> Any:
         with refused():
             return _gateway.persist_worker_delegation(
                 self._store.holder(), epoch=epoch, execution_id=execution_id, session_id=session_id,
                 generation=generation, sequence=sequence, operation=operation, payload=payload, worker_pid=worker_pid,
-                worker_birth=worker_birth, owner_started_at=owner_started_at, probe_refused=probe_refused)['value']
+                worker_birth=worker_birth, owner_started_at=owner_started_at, probe_refused=probe_refused)
+
+    def _ledger(self, operation: str, payload: Any, epoch: Any, execution_id: Any, session_id: Any, generation: Any,
+                sequence: Any, worker_pid: Any, worker_birth: Any) -> Any:
+        return self._ledger_receipt(operation, payload, epoch, execution_id, session_id, generation, sequence,
+                                    worker_pid, worker_birth)['value']
 
     # ── WorkerExecutionRepository ─────────────────────────────────────────────
 
@@ -386,9 +391,10 @@ class SQLiteWorkerExecutionRepository:
 
     # ── WorkerDelegationLedger ────────────────────────────────────────────────
 
-    def dispatch_delegation(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, dispatch: WorkerDelegationDispatch | WorkerDelegationPayload, worker_pid: int, worker_birth: float, owner_started_at: int | None, probe_refused: Literal['permission_denied', 'worker_not_live'] | None = None) -> None:
-        self._ledger('delegation.dispatch', delegation_payload(dispatch), epoch, execution_id, session_id, generation, sequence,
-                     worker_pid, worker_birth, owner_started_at=owner_started_at, probe_refused=probe_refused)
+    def dispatch_delegation(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, dispatch: WorkerDelegationDispatch | WorkerDelegationPayload, worker_pid: int, worker_birth: float, owner_started_at: int | None, probe_refused: Literal['permission_denied', 'worker_not_live'] | None = None) -> Literal['delegation_capacity'] | None:
+        return self._ledger_receipt('delegation.dispatch', delegation_payload(dispatch), epoch, execution_id, session_id,
+                                    generation, sequence, worker_pid, worker_birth, owner_started_at=owner_started_at,
+                                    probe_refused=probe_refused).get('refused')
 
     def complete_delegation(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, completion: WorkerDelegationCompletion | WorkerDelegationPayload, worker_pid: int, worker_birth: float) -> None:
         self._ledger('delegation.complete', delegation_payload(completion), epoch,
