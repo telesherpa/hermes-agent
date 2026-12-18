@@ -12,6 +12,7 @@ import re
 
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway import session_queue_hold
 from gateway.session_contract import SessionRef
 from gateway.session_persistence import authority_persistence
 from persistence.authority.admissions import GateRefusal
@@ -758,12 +759,21 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
     from functools import partial
     from gateway.session_runtime_workers import tracked_write
     from gateway.session_authority import admission_row
-    admitted, replaced = partial(authority._admitted, ref, event), []
+    admitted, replaced, refused = partial(authority._admitted, ref, event), [], partial(authority._wake_full_fifo, ref)
     if replaces is not None:
         def admitted(row, admitted=admitted):
+            session_queue_hold.retire(authority, ref, identity)
+            # Held in the view before its drain is scheduled, when its write inherited the stored hold.
+            session_queue_hold.inherit_stored(authority, ref, identity, replaced and replaced[1])
             if replaced:  # cancelled in the committed write; an exact replay cancels nothing
                 authority._settle_cancelled(ref, replaces)
             return admitted(row)
+
+        def refused(exc, refused=refused):
+            session_queue_hold.retire(authority, ref, identity)
+            return refused(exc)
+        # Before the write is enqueued: a Stop racing it holds this replacement with the row it replaces.
+        session_queue_hold.reserve(authority, ref, replaces, identity, 'automation:' + entry.session_key)
     store, payload = authority_persistence(authority), deepcopy(payload)
     from persistence.authority.admissions import QueuedFold
 
@@ -790,13 +800,14 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
             request_id=identity, payload=payload, gate=gate,
             supersedes=replaces if fold is None else None,
             fold=None if fold is None else QueuedFold(replaces, frozenset(fold)))
-        replaced[:] = [replaces] if created and replaces is not None else []
+        # The replaced row, and whether this write inherited its stored hold (read in the same ordered step).
+        replaced[:] = [replaces, identity in store.admissions.queue_hold(session_id=ref.session_id)] \
+            if created and replaces is not None else []
         if replay is not None:
             replay.created = created
         return admission_row(row)
     return await tracked_write(authority, admit, then=admitted, ordered=True,
-                               after=partial(authority._schedule_admitted, ref),
-                               refused=partial(authority._wake_full_fifo, ref))
+                               after=partial(authority._schedule_admitted, ref), refused=refused)
 
 
 _ROUTE_WAKE_PRODUCERS = frozenset({'kanban-wake', 'loop-tick'})
@@ -854,10 +865,21 @@ async def move_route_wakes(runner, session_key, old_session_id):
         # The old conversation left the route at its rotation (gateway/session_detached.py).
         authority.sessions.setdefault(new.session_id, LiveSession(lane_source(authority.sessions[old.session_id].source),
                                                                   session_key))
-        await tracked_write(authority, lambda row=row, payload=payload: admission_row(store.admissions.admit(
-            epoch=authority.epoch, principal_id=row.principal_id, session_id=new.session_id,
-            request_id=row.request_id, payload=payload, gate=authority.gate_refusal())[0]),
-            then=partial(authority._admitted, new, None), ordered=True, after=partial(authority._schedule_admitted, new))
+
+        def readmit(row=row, payload=payload):
+            # A wake the old session's Stop held stays held on the new one, in its own admission write.
+            moved = admission_row(store.admissions.admit(
+                epoch=authority.epoch, principal_id=row.principal_id, session_id=new.session_id,
+                request_id=row.request_id, payload=payload, gate=authority.gate_refusal(),
+                inherits_hold_from=old.session_id)[0])
+            return moved, row.request_id in store.admissions.queue_hold(session_id=new.session_id)
+
+        def readmitted(result):
+            moved, held = result
+            session_queue_hold.inherit_stored(authority, new, moved['request_id'], held)  # before its drain
+            return authority._admitted(new, None, moved)
+        await tracked_write(authority, readmit, then=readmitted, ordered=True,
+                            after=partial(authority._schedule_admitted, new))
 
 
 def _local_owner(authority, session_key):

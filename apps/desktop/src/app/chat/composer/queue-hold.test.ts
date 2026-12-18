@@ -4,7 +4,7 @@
 // paused while it runs, or held with no Resume to release it.
 import { afterEach, expect, it, vi } from 'vitest'
 
-import { stopInterruptParams } from '@/app/session/hooks/use-prompt-actions/stop-turn'
+import { stopHoldNotStored, stopInterruptParams } from '@/app/session/hooks/use-prompt-actions/stop-turn'
 import {
   $queuedPromptsBySession,
   isQueueParked,
@@ -66,4 +66,12 @@ it('asks the owner to hold a compressed chat’s queue, parked under its lineage
   reconcileOwnerQueueHold('root', true)
 
   expect(stopInterruptParams('runtime', ['tip', 'runtime'])).toEqual({ session_id: 'runtime', hold_queue: true })
+})
+
+it('warns only when the owner served the Stop but could not store its queue hold', () => {
+  // `hold_stored: false`: the turn stopped and this owner holds the queue, but a restart would release it.
+  expect(stopHoldNotStored({ execution_state: 'idle', hold_stored: false })).toBe(true)
+  expect(stopHoldNotStored({ execution_state: 'idle' })).toBe(false)
+  expect(stopHoldNotStored({ execution_state: 'idle', hold_stored: true })).toBe(false)
+  expect(stopHoldNotStored(undefined)).toBe(false)
 })

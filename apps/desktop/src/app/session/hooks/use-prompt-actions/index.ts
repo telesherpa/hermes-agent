@@ -91,6 +91,7 @@ import {
   finishStop,
   offerStopRetry,
   revertStoppedTurn,
+  stopHoldNotStored,
   stopInterruptParams
 } from './stop-turn'
 import { captureSubmissionDestination } from './submission-destination'
@@ -867,7 +868,7 @@ export function usePromptActions({
       const attempt = beginStop(sessionId, updater => updateSessionState(sessionId, updater))
 
       try {
-        await withSessionNotFoundResume(
+        const { result: reply } = await withSessionNotFoundResume(
           sessionId,
           storedSessionId,
           liveId => requestGateway('session.interrupt', stopInterruptParams(liveId, [storedSessionId, sessionId])),
@@ -881,6 +882,11 @@ export function usePromptActions({
             }
           }
         )
+
+        if (stopHoldNotStored(reply)) {
+          notify({ kind: 'warning', message: copy.stopHoldNotStored })
+        }
+
         // A new send while the Stop was pending owns the chat now: leave its panels and busy flag.
         if (finishStop(attempt, currentState())) {
           clearStoppedTurnPanels(sessionId)
@@ -916,7 +922,7 @@ export function usePromptActions({
         notifyError(err, copy.stopFailed, retry ? { action: { label: copy.stopRetry, onClick: onRetry } } : {})
       }
     },
-    [activeSessionIdRef, busyRef, copy.stopFailed, copy.stopRetry, requestGateway, updateSessionState]
+    [activeSessionIdRef, busyRef, copy.stopFailed, copy.stopHoldNotStored, copy.stopRetry, requestGateway, updateSessionState]
   )
 
   const stopSessionRef = useRef(stopSession)
